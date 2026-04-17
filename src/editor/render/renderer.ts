@@ -1,3 +1,4 @@
+import { getSelectedImage } from '../commands';
 import { PARAGRAPH_FONT, TABLE_FONT } from '../layout/layout-engine';
 import { pointToKey } from '../selection';
 import type { BlockLayout, ImageBlockLayout, RenderFrame } from '../types';
@@ -68,7 +69,7 @@ export class Renderer {
     }
 
     if (layout.type === 'image' && block.type === 'image') {
-      this.drawImage(ctx, layout, block.src, block.alt ?? 'image');
+      this.drawImage(ctx, layout, block.src, block.alt ?? 'image', getSelectedImage(frame.doc, frame.selection)?.id === block.id);
       return;
     }
 
@@ -83,6 +84,7 @@ export class Renderer {
     layout: ImageBlockLayout,
     src: string,
     alt: string,
+    selected: boolean,
   ): void {
     const image = this.getImage(src);
 
@@ -99,6 +101,14 @@ export class Renderer {
       ctx.fillStyle = '#475569';
       ctx.font = '14px system-ui, sans-serif';
       ctx.fillText(alt || 'Image', layout.rect.x + 16, layout.rect.y + 28);
+    }
+
+    if (selected) {
+      ctx.strokeStyle = '#2563eb';
+      ctx.lineWidth = 3;
+      ctx.shadowColor = 'rgba(37, 99, 235, 0.22)';
+      ctx.shadowBlur = 10;
+      ctx.strokeRect(layout.rect.x - 2, layout.rect.y - 2, layout.rect.width + 4, layout.rect.height + 4);
     }
 
     ctx.restore();
