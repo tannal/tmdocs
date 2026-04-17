@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from 'bun';
+import * as Y from 'yjs';
 
 type PresencePayload = {
   clientId: number;
@@ -7,19 +8,56 @@ type PresencePayload = {
   selection: unknown;
 };
 
+const encode = (update: Uint8Array): number[] => Array.from(update);
+const decode = (update: number[]): Uint8Array => Uint8Array.from(update);
+
 type WireMessage =
   | { type: 'sync'; update: number[] }
+  | { type: 'sync-init'; update: number[] }
   | { type: 'presence'; payload: PresencePayload }
   | { type: 'presence-sync'; payloads: PresencePayload[] }
   | { type: 'presence-remove'; clientId: number };
 
+type PresenceEntry = {
+  connectionId: number;
+  payload: PresencePayload;
+};
+
+type RoomSocket = ServerWebSocket<{
+  roomId: string;
+  connectionId: number;
+  presenceClientId: number | null;
+}>;
+
 type RoomState = {
-  sockets: Set<ServerWebSocket<{ roomId: string; clientId: number }>>;
-  presences: Map<number, PresencePayload>;
+  sockets: Set<RoomSocket>;
+  presences: Map<number, PresenceEntry>;
+  ydoc: Y.Doc;
 };
 
 const rooms = new Map<string, RoomState>();
-let nextClientId = 1;
+let nextConnectionId = 1;
+
+const getRoomBlocks = (ydoc: Y.Doc): Y.Array<Y.Map<unknown>> => ydoc.getArray<Y.Map<unknown>>('blocks');
+
+const isBlankRoomDocument = (ydoc: Y.Doc): boolean => {
+  const blocks = getRoomBlocks(ydoc);
+  if (blocks.length === 0) {
+    return true;
+  }
+
+  if (blocks.length !== 1) {
+    return false;
+  }
+
+  const block = blocks.get(0);
+  if (!block || String(block.get('type')) !== 'paragraph') {
+    return false;
+  }
+
+  const text = block.get('text');
+  return text instanceof Y.Text && text.length === 0;
+};
 
 const getRoom = (roomId: string): RoomState => {
   const existing = rooms.get(roomId);
@@ -30,6 +68,7 @@ const getRoom = (roomId: string): RoomState => {
   const room: RoomState = {
     sockets: new Set(),
     presences: new Map(),
+    ydoc: new Y.Doc(),
   };
   rooms.set(roomId, room);
   return room;
@@ -38,7 +77,7 @@ const getRoom = (roomId: string): RoomState => {
 const broadcast = (
   roomId: string,
   message: WireMessage,
-  except?: ServerWebSocket<{ roomId: string; clientId: number }>,
+  except?: RoomSocket,
 ): void => {
   const room = rooms.get(roomId);
   if (!room) {
@@ -59,19 +98,21 @@ const cleanupRoom = (roomId: string): void => {
     return;
   }
 
-  if (room.sockets.size === 0) {
+  const hasDocumentState = !isBlankRoomDocument(room.ydoc);
+  if (room.sockets.size === 0 && room.presences.size === 0 && !hasDocumentState) {
     rooms.delete(roomId);
   }
 };
 
-Bun.serve<{ roomId: string; clientId: number }>({
+Bun.serve<{ roomId: string; connectionId: number; presenceClientId: number | null }>({
   port: 8787,
   fetch(req, server) {
     const url = new URL(req.url);
     const roomId = url.searchParams.get('room')?.trim() || 'demo-room';
-    const clientId = nextClientId += 1;
+    const connectionId = nextConnectionId;
+    nextConnectionId += 1;
 
-    if (server.upgrade(req, { data: { roomId, clientId } })) {
+    if (server.upgrade(req, { data: { roomId, connectionId, presenceClientId: null } })) {
       return undefined;
     }
 
@@ -79,18 +120,24 @@ Bun.serve<{ roomId: string; clientId: number }>({
   },
   websocket: {
     open(socket) {
-      const { roomId, clientId } = socket.data;
+      const { roomId, connectionId } = socket.data;
       const room = getRoom(roomId);
       room.sockets.add(socket);
 
       socket.send(
         JSON.stringify({
+          type: 'sync-init',
+          update: encode(Y.encodeStateAsUpdate(room.ydoc)),
+        } satisfies WireMessage),
+      );
+      socket.send(
+        JSON.stringify({
           type: 'presence-sync',
-          payloads: [...room.presences.values()],
+          payloads: [...room.presences.values()].map((entry) => entry.payload),
         } satisfies WireMessage),
       );
 
-      console.log(`[ws] client ${clientId} connected to ${roomId}`);
+      console.log(`[ws] connection ${connectionId} connected to ${roomId}`);
     },
     message(socket, rawMessage) {
       const { roomId } = socket.data;
@@ -98,27 +145,40 @@ Bun.serve<{ roomId: string; clientId: number }>({
       const message = JSON.parse(String(rawMessage)) as WireMessage;
 
       if (message.type === 'sync') {
+        Y.applyUpdate(room.ydoc, decode(message.update));
         broadcast(roomId, message, socket);
         return;
       }
 
       if (message.type === 'presence') {
-        room.presences.set(message.payload.clientId, message.payload);
+        const previousClientId = socket.data.presenceClientId;
+        if (previousClientId !== null && previousClientId !== message.payload.clientId) {
+          room.presences.delete(previousClientId);
+          broadcast(roomId, { type: 'presence-remove', clientId: previousClientId }, socket);
+        }
+
+        socket.data.presenceClientId = message.payload.clientId;
+        room.presences.set(message.payload.clientId, {
+          connectionId: socket.data.connectionId,
+          payload: message.payload,
+        });
         broadcast(roomId, message, socket);
       }
     },
     close(socket) {
-      const { roomId, clientId } = socket.data;
+      const { roomId, connectionId, presenceClientId } = socket.data;
       const room = rooms.get(roomId);
       if (!room) {
         return;
       }
 
       room.sockets.delete(socket);
-      room.presences.delete(clientId);
-      broadcast(roomId, { type: 'presence-remove', clientId });
+      if (presenceClientId !== null) {
+        room.presences.delete(presenceClientId);
+        broadcast(roomId, { type: 'presence-remove', clientId: presenceClientId });
+      }
       cleanupRoom(roomId);
-      console.log(`[ws] client ${clientId} disconnected from ${roomId}`);
+      console.log(`[ws] connection ${connectionId} disconnected from ${roomId}`);
     },
   },
 });

@@ -47,6 +47,16 @@ export const createApp = (root: HTMLElement): void => {
           <textarea id="editor-input" class="hidden-input" spellcheck="false" aria-label="document input"></textarea>
         </div>
       </main>
+      <div id="editor-context-menu" class="context-menu" aria-hidden="true">
+        <button type="button" class="context-menu__item" data-action="copy">复制</button>
+        <button type="button" class="context-menu__item" data-action="cut">剪切</button>
+        <button type="button" class="context-menu__item" data-action="paste">粘贴</button>
+        <button type="button" class="context-menu__item" data-action="delete">删除</button>
+        <button type="button" class="context-menu__item" data-action="select-all">全选</button>
+        <button type="button" class="context-menu__item" data-action="undo">撤销</button>
+        <button type="button" class="context-menu__item" data-action="redo">重做</button>
+        <button type="button" class="context-menu__item" data-action="insert-table">插入表格</button>
+      </div>
       <footer class="footer">
         <span>当前房间：<strong id="room-display">${getDefaultRoom()}</strong></span>
         <span>支持文本、图片、表格、撤销重做、中文输入和实时协同</span>
@@ -62,8 +72,9 @@ export const createApp = (root: HTMLElement): void => {
   const roomInput = root.querySelector<HTMLInputElement>('#room-input');
   const roomApplyButton = root.querySelector<HTMLButtonElement>('#room-apply');
   const insertTableButton = root.querySelector<HTMLButtonElement>('#insert-table');
+  const contextMenu = root.querySelector<HTMLElement>('#editor-context-menu');
 
-  if (!host || !canvas || !textarea || !statusElement || !roomElement || !roomInput || !roomApplyButton || !insertTableButton) {
+  if (!host || !canvas || !textarea || !statusElement || !roomElement || !roomInput || !roomApplyButton || !insertTableButton || !contextMenu) {
     throw new Error('Failed to initialize application UI');
   }
 
@@ -75,6 +86,7 @@ export const createApp = (root: HTMLElement): void => {
     wsEndpoint: getWsEndpoint(),
     statusElement,
     roomElement,
+    contextMenu,
   });
 
   roomApplyButton.addEventListener('click', () => {

@@ -1,4 +1,5 @@
-import type { RemotePresence, SelectionRange } from '../types';
+import * as Y from 'yjs';
+import type { CollaborationStatus, RemotePresence, SelectionRange } from '../types';
 import { createLocalPresence, toRemotePresence, type PresencePayload } from './presence';
 import { YDocBinding } from './yjs-binding';
 
@@ -7,14 +8,18 @@ const decode = (update: number[]): Uint8Array => Uint8Array.from(update);
 
 type WireMessage =
   | { type: 'sync'; update: number[] }
+  | { type: 'sync-init'; update: number[] }
   | { type: 'presence'; payload: PresencePayload }
   | { type: 'presence-sync'; payloads: PresencePayload[] }
   | { type: 'presence-remove'; clientId: number };
 
-type Status = 'connecting' | 'connected' | 'disconnected';
-
 type PresenceListener = (presences: RemotePresence[]) => void;
-type StatusListener = (status: Status) => void;
+type StatusListener = (status: CollaborationStatus) => void;
+
+type CollaborationClientOptions = {
+  autoConnect?: boolean;
+  onFirstSync?: () => void;
+};
 
 export class CollaborationClient {
   readonly localPresence: RemotePresence;
@@ -24,32 +29,43 @@ export class CollaborationClient {
   private readonly remotes = new Map<number, RemotePresence>();
   private readonly presenceListeners = new Set<PresenceListener>();
   private readonly statusListeners = new Set<StatusListener>();
-  private status: Status = 'connecting';
+  private readonly docUpdateHandler: (update: Uint8Array, origin: unknown) => void;
+  private status: CollaborationStatus;
+  private initialized = false;
+  private destroyed = false;
 
   constructor(
     private readonly binding: YDocBinding,
     private readonly roomId: string,
     private readonly endpoint: string,
+    private readonly options: CollaborationClientOptions = {},
   ) {
+    this.status = 'connecting';
     this.localPresence = createLocalPresence(binding.ydoc.clientID);
-
-    this.binding.ydoc.on('update', (update, origin) => {
-      if (!this.binding.isLocalOrigin(origin)) {
+    this.docUpdateHandler = (update, origin) => {
+      if (!this.binding.isLocalOrigin(origin) || !this.initialized) {
         return;
       }
 
       this.send({ type: 'sync', update: encode(update) });
-    });
+    };
 
-    this.connect();
+    this.binding.ydoc.on('update', this.docUpdateHandler);
+    if (this.options.autoConnect !== false) {
+      this.connect();
+    }
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.initialized = false;
+
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
 
+    this.binding.ydoc.off('update', this.docUpdateHandler);
     this.socket?.close();
     this.socket = null;
     this.remotes.clear();
@@ -70,6 +86,10 @@ export class CollaborationClient {
 
   updateSelection(selection: SelectionRange | null): void {
     this.localPresence.selection = selection;
+    if (!this.initialized) {
+      return;
+    }
+
     this.send({
       type: 'presence',
       payload: {
@@ -81,18 +101,41 @@ export class CollaborationClient {
     });
   }
 
-  private connect(): void {
+  connect(): void {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (this.socket && this.socket.readyState !== WebSocket.CLOSED) {
+      return;
+    }
+
+    this.initialized = false;
     this.setStatus('connecting');
     this.socket = new WebSocket(`${this.endpoint}?room=${encodeURIComponent(this.roomId)}`);
 
     this.socket.addEventListener('open', () => {
       this.setStatus('connected');
-      this.send({ type: 'sync', update: encode(this.binding.encodeStateAsUpdate()) });
-      this.updateSelection(this.localPresence.selection);
     });
 
     this.socket.addEventListener('message', (event) => {
       const message = JSON.parse(String(event.data)) as WireMessage;
+
+      if (message.type === 'sync-init') {
+        const remoteUpdate = decode(message.update);
+        const remoteStateVector = Y.encodeStateVectorFromUpdate(remoteUpdate);
+        this.binding.applyRemoteUpdate(remoteUpdate);
+
+        const missing = Y.encodeStateAsUpdate(this.binding.ydoc, remoteStateVector);
+        if (missing.length > 0) {
+          this.send({ type: 'sync', update: encode(missing) });
+        }
+
+        this.initialized = true;
+        this.updateSelection(this.localPresence.selection);
+        this.options.onFirstSync?.();
+        return;
+      }
 
       if (message.type === 'sync') {
         this.binding.applyRemoteUpdate(decode(message.update));
@@ -134,7 +177,7 @@ export class CollaborationClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) {
+    if (this.destroyed || this.reconnectTimer !== null) {
       return;
     }
 
@@ -157,7 +200,7 @@ export class CollaborationClient {
     this.presenceListeners.forEach((listener) => listener(values));
   }
 
-  private setStatus(status: Status): void {
+  private setStatus(status: CollaborationStatus): void {
     this.status = status;
     this.statusListeners.forEach((listener) => listener(status));
   }

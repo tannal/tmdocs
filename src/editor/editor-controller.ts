@@ -1,12 +1,20 @@
 import { extractSelectionText, getSelectedImage, insertText as previewInsertText, selectDocument } from './commands';
 import { clampSelection, createInitialDocument, movePointLeft, movePointRight } from './document';
 import { CollaborationClient } from './collab/client';
+import { loadRoomUpdate, observeRoomPersistence } from './collab/local-store';
 import { YDocBinding } from './collab/yjs-binding';
 import { EditorHistory } from './history';
 import { hitTestPoint, getCaretLayout, moveCaretVertically } from './layout/hit-test';
-import { LayoutEngine } from './layout/layout-engine';
+import { getSelectionRects, LayoutEngine } from './layout/layout-engine';
 import { collapseToEnd, collapseToStart, isCollapsed, normalizeSelection } from './selection';
-import type { CaretLayout, DocumentModel, LayoutSnapshot, RemotePresence, SelectionRange } from './types';
+import type {
+  CaretLayout,
+  CollaborationStatus,
+  DocumentModel,
+  LayoutSnapshot,
+  RemotePresence,
+  SelectionRange,
+} from './types';
 import { attachClipboardHandlers } from './clipboard/clipboard';
 import { attachImeHandlers } from './input/ime';
 import { attachKeyboardHandlers } from './input/keyboard';
@@ -21,6 +29,7 @@ export type EditorControllerOptions = {
   wsEndpoint: string;
   statusElement: HTMLElement;
   roomElement: HTMLElement;
+  contextMenu: HTMLElement;
 };
 
 const CARET_BLINK_MS = 530;
@@ -28,7 +37,7 @@ const CARET_SCROLL_MARGIN = 56;
 const MIN_VIEWPORT_WIDTH = 320;
 const MIN_VIEWPORT_HEIGHT = 360;
 
-const readFileAsDataUrl = (file: File): Promise<string> =>
+const readFileAsDataUrl = (file: Blob): Promise<string> =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
@@ -46,18 +55,21 @@ const loadImageSize = (src: string): Promise<{ width: number; height: number }> 
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
 
+type ContextMenuAction = 'copy' | 'cut' | 'paste' | 'delete' | 'select-all' | 'undo' | 'redo' | 'insert-table';
+
 export class EditorController {
-  private readonly binding = new YDocBinding(createInitialDocument());
-  private readonly history = new EditorHistory(this.binding.undoManager);
+  private binding!: YDocBinding;
+  private history!: EditorHistory;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly layoutEngine: LayoutEngine;
   private readonly renderer: Renderer;
   private readonly cleanups: Array<() => void> = [];
-  private collab: CollaborationClient;
-  private doc: DocumentModel = this.binding.getDocument();
+  private collab!: CollaborationClient;
+  private roomCleanups: Array<() => void> = [];
+  private doc: DocumentModel = { blocks: [] };
   private selection: SelectionRange = {
-    anchor: { blockIndex: 0, kind: 'paragraph', offset: this.doc.blocks[0]?.type === 'paragraph' ? this.doc.blocks[0].text.length : 0 },
-    focus: { blockIndex: 0, kind: 'paragraph', offset: this.doc.blocks[0]?.type === 'paragraph' ? this.doc.blocks[0].text.length : 0 },
+    anchor: { blockIndex: 0, kind: 'paragraph', offset: 0 },
+    focus: { blockIndex: 0, kind: 'paragraph', offset: 0 },
   };
   private layout: LayoutSnapshot | null = null;
   private remotes: RemotePresence[] = [];
@@ -66,7 +78,9 @@ export class EditorController {
   private focused = false;
   private caretVisible = true;
   private caretBlinkTimer: number | null = null;
-  private roomId: string;
+  private roomId = '';
+  private roomSessionToken = 0;
+  private contextMenuVisible = false;
 
   constructor(private readonly options: EditorControllerOptions) {
     const context = options.canvas.getContext('2d');
@@ -77,18 +91,7 @@ export class EditorController {
     this.ctx = context;
     this.layoutEngine = new LayoutEngine(context);
     this.renderer = new Renderer(() => this.render());
-    this.roomId = options.roomId;
-    this.collab = this.createCollaborationClient(options.roomId);
-
-    this.cleanups.push(
-      this.binding.onChange((doc, meta) => {
-        this.doc = doc;
-        if (meta.source !== 'local') {
-          this.selection = clampSelection(this.doc, this.selection);
-        }
-        this.render();
-      }),
-    );
+    this.startRoomSession(options.roomId);
 
     this.cleanups.push(
       attachKeyboardHandlers(this.options.textarea, {
@@ -171,6 +174,60 @@ export class EditorController {
       }),
     );
 
+    const onContextMenu = (event: MouseEvent): void => {
+      event.preventDefault();
+      this.dragging = false;
+
+      const point = this.toCanvasPoint(event);
+      if (!this.isPointInsideCurrentSelection(point)) {
+        this.setSelection(this.createSelectionAtPoint(point));
+      }
+
+      this.openContextMenu(event.clientX, event.clientY);
+    };
+    this.options.canvas.addEventListener('contextmenu', onContextMenu);
+    this.cleanups.push(() => this.options.canvas.removeEventListener('contextmenu', onContextMenu));
+
+    const onDocumentPointerDown = (event: PointerEvent): void => {
+      if (!this.contextMenuVisible) {
+        return;
+      }
+
+      if (event.target instanceof Node && this.options.contextMenu.contains(event.target)) {
+        return;
+      }
+
+      this.hideContextMenu();
+    };
+    document.addEventListener('pointerdown', onDocumentPointerDown);
+    this.cleanups.push(() => document.removeEventListener('pointerdown', onDocumentPointerDown));
+
+    const onDocumentKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || !this.contextMenuVisible) {
+        return;
+      }
+
+      event.preventDefault();
+      this.hideContextMenu(true);
+    };
+    document.addEventListener('keydown', onDocumentKeyDown);
+    this.cleanups.push(() => document.removeEventListener('keydown', onDocumentKeyDown));
+
+    const onContextMenuClick = (event: MouseEvent): void => {
+      if (!(event.target instanceof Element)) {
+        return;
+      }
+
+      const action = event.target.closest<HTMLButtonElement>('[data-action]')?.dataset.action as ContextMenuAction | undefined;
+      if (!action) {
+        return;
+      }
+
+      void this.runContextMenuAction(action);
+    };
+    this.options.contextMenu.addEventListener('click', onContextMenuClick);
+    this.cleanups.push(() => this.options.contextMenu.removeEventListener('click', onContextMenuClick));
+
     const onResize = (): void => {
       this.render();
       this.ensureCaretVisible();
@@ -182,10 +239,10 @@ export class EditorController {
   }
 
   destroy(): void {
+    this.hideContextMenu();
     this.stopCaretBlink();
+    this.stopRoomSession();
     this.cleanups.forEach((cleanup) => cleanup());
-    this.collab.destroy();
-    this.binding.destroy();
   }
 
   focus(): void {
@@ -224,33 +281,117 @@ export class EditorController {
 
   setRoom(roomId: string): void {
     const nextRoom = roomId.trim() || 'demo-room';
-    if (nextRoom === this.roomId) {
+    if (nextRoom === this.options.roomElement.textContent) {
       return;
     }
 
-    this.collab.destroy();
-    this.roomId = nextRoom;
-    this.collab = this.createCollaborationClient(nextRoom);
+    this.hideContextMenu();
+    this.startRoomSession(nextRoom);
     this.render();
     this.ensureCaretVisible();
   }
 
-  private createCollaborationClient(roomId: string): CollaborationClient {
+  private startRoomSession(roomId: string): void {
+    if (this.roomCleanups.length > 0) {
+      this.stopRoomSession();
+    }
+
+    const sessionToken = this.roomSessionToken + 1;
+    this.roomSessionToken = sessionToken;
+    this.roomId = roomId;
+
+    const binding = new YDocBinding();
+    const history = new EditorHistory(binding.undoManager);
+    const collab = new CollaborationClient(binding, roomId, this.options.wsEndpoint, {
+      autoConnect: false,
+      onFirstSync: () => {
+        if (this.roomSessionToken !== sessionToken || this.binding !== binding || this.collab !== collab) {
+          return;
+        }
+
+        if (!binding.hasContent()) {
+          binding.initializeEmpty(createInitialDocument(), 'local');
+        }
+      },
+    });
+
+    this.binding = binding;
+    this.history = history;
+    this.collab = collab;
     this.options.roomElement.textContent = roomId;
-    const client = new CollaborationClient(this.binding, roomId, this.options.wsEndpoint);
-    this.cleanups.push(
-      client.onPresenceChange((remotes) => {
+    this.doc = binding.getDocument();
+    this.selection = this.createDefaultSelection(this.doc);
+    this.remotes = [];
+    this.composingText = '';
+    this.dragging = false;
+
+    this.roomCleanups = [
+      binding.onChange((doc, meta) => {
+        this.doc = doc;
+        if (meta.source !== 'local') {
+          this.selection = clampSelection(this.doc, this.selection);
+        }
+        this.render();
+      }),
+      collab.onPresenceChange((remotes) => {
         this.remotes = remotes;
         this.render();
       }),
-    );
-    this.cleanups.push(
-      client.onStatusChange((status) => {
-        this.options.statusElement.textContent = status === 'connected' ? '已连接' : status === 'connecting' ? '连接中…' : '已断开';
+      collab.onStatusChange((status) => {
+        this.updateStatusLabel(status);
       }),
-    );
-    this.syncPresence(client);
-    return client;
+    ];
+
+    this.syncPresence(collab);
+    void this.restoreRoomSnapshot(roomId, binding, collab, sessionToken);
+  }
+
+  private stopRoomSession(): void {
+    this.roomSessionToken += 1;
+    const cleanups = this.roomCleanups;
+    this.roomCleanups = [];
+    cleanups.forEach((cleanup) => cleanup());
+
+    this.remotes = [];
+    this.collab.destroy();
+    this.binding.destroy();
+  }
+
+  private async restoreRoomSnapshot(
+    roomId: string,
+    binding: YDocBinding,
+    collab: CollaborationClient,
+    sessionToken: number,
+  ): Promise<void> {
+    const update = await loadRoomUpdate(roomId);
+    if (this.roomSessionToken !== sessionToken || this.binding !== binding || this.collab !== collab) {
+      return;
+    }
+
+    if (update && update.length > 0) {
+      binding.applyRemoteUpdate(update);
+      this.selection = clampSelection(binding.getDocument(), this.selection);
+      this.syncPresence(collab);
+    }
+
+    if (this.roomSessionToken !== sessionToken || this.binding !== binding || this.collab !== collab) {
+      return;
+    }
+
+    this.roomCleanups.push(observeRoomPersistence(roomId, binding));
+    collab.connect();
+  }
+
+  private createDefaultSelection(doc: DocumentModel): SelectionRange {
+    return clampSelection(doc, {
+      anchor: { blockIndex: 0, kind: 'paragraph', offset: 0 },
+      focus: { blockIndex: 0, kind: 'paragraph', offset: 0 },
+    });
+  }
+
+  private updateStatusLabel(status: CollaborationStatus): void {
+    this.options.statusElement.textContent =
+      status === 'connected' ? '已连接' : status === 'connecting' ? '连接中…' : '离线编辑中';
   }
 
   private getVisualState(): { doc: DocumentModel; selection: SelectionRange } {
@@ -383,6 +524,231 @@ export class EditorController {
     }
   }
 
+  private getSelectionContent(): { image: ReturnType<typeof getSelectedImage>; text: string } {
+    return {
+      image: getSelectedImage(this.doc, this.selection),
+      text: extractSelectionText(this.doc, this.selection),
+    };
+  }
+
+  private createSelectionAtPoint(point: { x: number; y: number }): SelectionRange {
+    if (!this.layout) {
+      return this.selection;
+    }
+
+    const imageLayout = this.layout.blockLayouts.find(
+      (layout) =>
+        layout.type === 'image' &&
+        point.x >= layout.rect.x &&
+        point.x <= layout.rect.x + layout.rect.width &&
+        point.y >= layout.rect.y &&
+        point.y <= layout.rect.y + layout.rect.height,
+    );
+
+    if (imageLayout && imageLayout.type === 'image') {
+      return {
+        anchor: { blockIndex: imageLayout.blockIndex, kind: 'image', offset: 0 },
+        focus: { blockIndex: imageLayout.blockIndex, kind: 'image', offset: 1 },
+      };
+    }
+
+    const caret = hitTestPoint(this.layout, point.x, point.y);
+    return { anchor: caret, focus: caret };
+  }
+
+  private isPointInsideCurrentSelection(point: { x: number; y: number }): boolean {
+    if (!this.layout) {
+      return false;
+    }
+
+    return getSelectionRects(this.doc, this.layout.blockLayouts, this.selection).some(
+      (rect) =>
+        point.x >= rect.x &&
+        point.x <= rect.x + rect.width &&
+        point.y >= rect.y &&
+        point.y <= rect.y + rect.height,
+    );
+  }
+
+  private toCanvasPoint(event: MouseEvent): { x: number; y: number } {
+    const rect = this.options.canvas.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top,
+    };
+  }
+
+  private getContextMenuItem(action: ContextMenuAction): HTMLButtonElement | null {
+    return this.options.contextMenu.querySelector(`[data-action="${action}"]`);
+  }
+
+  private updateContextMenuState(): void {
+    const { image, text } = this.getSelectionContent();
+    const hasSelection = !isCollapsed(this.selection);
+    const hasCopyableSelection = Boolean(image) || text.length > 0;
+    const canUseClipboard = 'clipboard' in navigator;
+
+    this.getContextMenuItem('copy')?.toggleAttribute('disabled', !hasCopyableSelection);
+    this.getContextMenuItem('cut')?.toggleAttribute('disabled', !hasSelection || !hasCopyableSelection);
+    this.getContextMenuItem('paste')?.toggleAttribute('disabled', !canUseClipboard);
+    this.getContextMenuItem('delete')?.toggleAttribute('disabled', !hasSelection);
+  }
+
+  private openContextMenu(clientX: number, clientY: number): void {
+    this.updateContextMenuState();
+    this.contextMenuVisible = true;
+    this.options.contextMenu.classList.add('context-menu--visible');
+    this.options.contextMenu.setAttribute('aria-hidden', 'false');
+    this.options.contextMenu.style.left = `${clientX}px`;
+    this.options.contextMenu.style.top = `${clientY}px`;
+
+    const margin = 8;
+    const width = this.options.contextMenu.offsetWidth;
+    const height = this.options.contextMenu.offsetHeight;
+    this.options.contextMenu.style.left = `${clamp(clientX, margin, Math.max(margin, window.innerWidth - width - margin))}px`;
+    this.options.contextMenu.style.top = `${clamp(clientY, margin, Math.max(margin, window.innerHeight - height - margin))}px`;
+  }
+
+  private hideContextMenu(restoreFocus = false): void {
+    this.contextMenuVisible = false;
+    this.options.contextMenu.classList.remove('context-menu--visible');
+    this.options.contextMenu.setAttribute('aria-hidden', 'true');
+    if (restoreFocus) {
+      this.focus();
+    }
+  }
+
+  private async writeImageSourceToClipboard(src: string): Promise<boolean> {
+    if (!src.startsWith('data:image/') || !('clipboard' in navigator) || !('ClipboardItem' in window)) {
+      return false;
+    }
+
+    try {
+      const response = await fetch(src);
+      const blob = await response.blob();
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async copySelectionToClipboard(): Promise<void> {
+    if (!('clipboard' in navigator)) {
+      return;
+    }
+
+    const { image, text } = this.getSelectionContent();
+    if (image) {
+      const copiedBinary = await this.writeImageSourceToClipboard(image.src);
+      if (!copiedBinary) {
+        try {
+          await navigator.clipboard.writeText(image.src);
+        } catch {
+          // ignore clipboard write errors
+        }
+      }
+      return;
+    }
+
+    if (text.length === 0) {
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // ignore clipboard write errors
+    }
+  }
+
+  private async insertImageFromBlob(blob: Blob, alt?: string): Promise<void> {
+    const src = await readFileAsDataUrl(blob);
+    const size = await loadImageSize(src);
+    this.applySelection(this.binding.insertImage(this.selection, { src, ...size, alt }));
+  }
+
+  private async insertClipboardText(text: string): Promise<void> {
+    if (text.startsWith('data:image/')) {
+      const size = await loadImageSize(text);
+      this.applySelection(this.binding.insertImage(this.selection, { src: text, ...size }));
+      return;
+    }
+
+    if (text.length > 0) {
+      this.insertText(text);
+    }
+  }
+
+  private async pasteFromClipboard(): Promise<void> {
+    if (!('clipboard' in navigator)) {
+      return;
+    }
+
+    if (typeof navigator.clipboard.read === 'function') {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imageType = item.types.find((type) => type.startsWith('image/'));
+          if (imageType) {
+            await this.insertImageFromBlob(await item.getType(imageType));
+            return;
+          }
+        }
+
+        const textItem = items.find((item) => item.types.includes('text/plain'));
+        if (textItem) {
+          await this.insertClipboardText(await (await textItem.getType('text/plain')).text());
+          return;
+        }
+      } catch {
+        // ignore and fall back to plain text reads
+      }
+    }
+
+    try {
+      await this.insertClipboardText(await navigator.clipboard.readText());
+    } catch {
+      // ignore clipboard read errors
+    }
+  }
+
+  private async runContextMenuAction(action: ContextMenuAction): Promise<void> {
+    switch (action) {
+      case 'copy':
+        await this.copySelectionToClipboard();
+        break;
+      case 'cut':
+        if (!isCollapsed(this.selection)) {
+          await this.copySelectionToClipboard();
+          this.applySelection(this.binding.deleteSelection(this.selection));
+        }
+        break;
+      case 'paste':
+        await this.pasteFromClipboard();
+        break;
+      case 'delete':
+        if (!isCollapsed(this.selection)) {
+          this.applySelection(this.binding.deleteSelection(this.selection));
+        }
+        break;
+      case 'select-all':
+        this.setSelection(selectDocument(this.doc));
+        break;
+      case 'undo':
+        this.undo();
+        break;
+      case 'redo':
+        this.redo();
+        break;
+      case 'insert-table':
+        this.insertTable();
+        break;
+    }
+
+    this.hideContextMenu(true);
+  }
+
   private setSelection(selection: SelectionRange): void {
     this.selection = clampSelection(this.doc, selection);
     this.syncPresence();
@@ -442,34 +808,15 @@ export class EditorController {
   }
 
   private handlePointerDown(point: { x: number; y: number }): void {
-    this.dragging = true;
-
     if (!this.layout) {
+      this.dragging = true;
       this.focus();
       return;
     }
 
-    const imageLayout = this.layout.blockLayouts.find(
-      (layout) =>
-        layout.type === 'image' &&
-        point.x >= layout.rect.x &&
-        point.x <= layout.rect.x + layout.rect.width &&
-        point.y >= layout.rect.y &&
-        point.y <= layout.rect.y + layout.rect.height,
-    );
-
-    if (imageLayout && imageLayout.type === 'image') {
-      this.setSelection({
-        anchor: { blockIndex: imageLayout.blockIndex, kind: 'image', offset: 0 },
-        focus: { blockIndex: imageLayout.blockIndex, kind: 'image', offset: 1 },
-      });
-      this.dragging = false;
-      this.focus();
-      return;
-    }
-
-    const caret = hitTestPoint(this.layout, point.x, point.y);
-    this.setSelection({ anchor: caret, focus: caret });
+    const selection = this.createSelectionAtPoint(point);
+    this.dragging = isCollapsed(selection);
+    this.setSelection(selection);
     this.focus();
   }
 
@@ -483,8 +830,7 @@ export class EditorController {
   }
 
   private async handleCopy(event: ClipboardEvent): Promise<void> {
-    const image = getSelectedImage(this.doc, this.selection);
-    const text = extractSelectionText(this.doc, this.selection);
+    const { image, text } = this.getSelectionContent();
 
     if (!image && text.length === 0) {
       return;
@@ -494,15 +840,7 @@ export class EditorController {
 
     if (image) {
       event.clipboardData?.setData('text/plain', image.src);
-      if (image.src.startsWith('data:image/') && 'clipboard' in navigator && 'ClipboardItem' in window) {
-        try {
-          const response = await fetch(image.src);
-          const blob = await response.blob();
-          await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
-        } catch {
-          // ignore clipboard binary fallback errors
-        }
-      }
+      void this.writeImageSourceToClipboard(image.src);
       return;
     }
 
@@ -517,22 +855,11 @@ export class EditorController {
     if (imageItem) {
       const file = imageItem.getAsFile();
       if (file) {
-        const src = await readFileAsDataUrl(file);
-        const size = await loadImageSize(src);
-        this.applySelection(this.binding.insertImage(this.selection, { src, ...size, alt: file.name }));
+        await this.insertImageFromBlob(file, file.name);
         return;
       }
     }
 
-    const text = event.clipboardData?.getData('text/plain') ?? '';
-    if (text.startsWith('data:image/')) {
-      const size = await loadImageSize(text);
-      this.applySelection(this.binding.insertImage(this.selection, { src: text, ...size }));
-      return;
-    }
-
-    if (text.length > 0) {
-      this.insertText(text);
-    }
+    await this.insertClipboardText(event.clipboardData?.getData('text/plain') ?? '');
   }
 }

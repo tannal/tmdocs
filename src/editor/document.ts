@@ -45,7 +45,7 @@ export const createTableBlock = (rows = 2, cols = 2): TableBlock => ({
 });
 
 export const createInitialDocument = (): DocumentModel => ({
-  blocks: [createParagraph('开始输入，或直接粘贴文本 / 图片。')],
+  blocks: [createParagraph('')],
 });
 
 export const cloneDocument = (doc: DocumentModel): DocumentModel =>

@@ -17,6 +17,10 @@ export const attachMouseHandlers = (
   bindings: MouseBindings,
 ): (() => void) => {
   const onPointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0) {
+      return;
+    }
+
     event.preventDefault();
     if (!element.hasPointerCapture(event.pointerId)) {
       element.setPointerCapture(event.pointerId);
@@ -25,16 +29,18 @@ export const attachMouseHandlers = (
   };
 
   const onPointerMove = (event: PointerEvent): void => {
-    if (event.buttons === 0 && !element.hasPointerCapture(event.pointerId)) {
+    if (!element.hasPointerCapture(event.pointerId)) {
       return;
     }
     bindings.onPointerMove(event, toLocalPoint(element, event));
   };
 
   const onPointerUp = (event: PointerEvent): void => {
-    if (element.hasPointerCapture(event.pointerId)) {
-      element.releasePointerCapture(event.pointerId);
+    if (!element.hasPointerCapture(event.pointerId)) {
+      return;
     }
+
+    element.releasePointerCapture(event.pointerId);
     bindings.onPointerUp(event, toLocalPoint(element, event));
   };
 

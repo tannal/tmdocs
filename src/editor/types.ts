@@ -60,6 +60,8 @@ export type RemotePresence = {
   connected: boolean;
 };
 
+export type CollaborationStatus = 'connecting' | 'connected' | 'disconnected';
+
 export type Rect = {
   x: number;
   y: number;

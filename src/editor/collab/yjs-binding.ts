@@ -1,6 +1,5 @@
 import * as Y from 'yjs';
 import {
-  createInitialDocument,
   createParagraph,
   getDocumentEnd,
   getDocumentStart,
@@ -148,23 +147,9 @@ export class YDocBinding {
 
   private readonly listeners = new Set<ChangeListener>();
 
-  constructor(initialDoc: DocumentModel = createInitialDocument()) {
+  constructor() {
     this.ydoc = new Y.Doc();
-    const root = this.ydoc.getMap<unknown>('root');
-    const existing = root.get('blocks');
-
-    if (existing instanceof Y.Array) {
-      this.blocks = existing as Y.Array<Y.Map<unknown>>;
-    } else {
-      this.blocks = new Y.Array<Y.Map<unknown>>();
-      root.set('blocks', this.blocks);
-    }
-
-    if (this.blocks.length === 0) {
-      this.ydoc.transact(() => {
-        this.blocks.insert(0, normalizeDocument(initialDoc).blocks.map((block) => createYBlock(block)));
-      }, this.systemOrigin);
-    }
+    this.blocks = this.ydoc.getArray<Y.Map<unknown>>('blocks');
 
     this.undoManager = new Y.UndoManager([this.blocks], {
       trackedOrigins: new Set([this.localOrigin]),
@@ -202,8 +187,30 @@ export class YDocBinding {
     return Y.encodeStateAsUpdate(this.ydoc);
   }
 
+  encodeStateVector(): Uint8Array {
+    return Y.encodeStateVector(this.ydoc);
+  }
+
   applyRemoteUpdate(update: Uint8Array): void {
     Y.applyUpdate(this.ydoc, update, this.remoteOrigin);
+  }
+
+  initializeEmpty(
+    initialDoc: DocumentModel = { blocks: [createParagraph('')] },
+    source: 'system' | 'local' = 'system',
+  ): void {
+    if (this.blocks.length > 0) {
+      return;
+    }
+
+    const origin = source === 'local' ? this.localOrigin : this.systemOrigin;
+    this.ydoc.transact(() => {
+      this.blocks.insert(0, normalizeDocument(initialDoc).blocks.map((block) => createYBlock(block)));
+    }, origin);
+  }
+
+  hasContent(): boolean {
+    return this.blocks.length > 0;
   }
 
   undo(): void {
@@ -219,7 +226,8 @@ export class YDocBinding {
     let result = selection;
 
     this.ydoc.transact(() => {
-      let workingSelection = selection;
+      this.ensureReadyForEditing();
+      let workingSelection = this.ensureSelection(selection);
       if (!isCollapsed(workingSelection)) {
         workingSelection = this.deleteSelectionInternal(workingSelection);
       }
@@ -301,7 +309,8 @@ export class YDocBinding {
     let result = selection;
 
     this.ydoc.transact(() => {
-      let workingSelection = selection;
+      this.ensureReadyForEditing();
+      let workingSelection = this.ensureSelection(selection);
       if (!isCollapsed(workingSelection)) {
         workingSelection = this.deleteSelectionInternal(workingSelection);
       }
@@ -362,7 +371,8 @@ export class YDocBinding {
     let result = selection;
 
     this.ydoc.transact(() => {
-      let workingSelection = selection;
+      this.ensureReadyForEditing();
+      let workingSelection = this.ensureSelection(selection);
       if (!isCollapsed(workingSelection)) {
         workingSelection = this.deleteSelectionInternal(workingSelection);
       }
@@ -436,7 +446,11 @@ export class YDocBinding {
     }
 
     const doc = this.getDocument();
-    const caret = selection.anchor;
+    if (doc.blocks.length === 0) {
+      return selection;
+    }
+
+    const caret = this.ensureSelection(selection).anchor;
     const previous = movePointLeft(doc, caret);
     if (pointsEqual(previous, caret)) {
       return selection;
@@ -451,7 +465,11 @@ export class YDocBinding {
     }
 
     const doc = this.getDocument();
-    const caret = selection.anchor;
+    if (doc.blocks.length === 0) {
+      return selection;
+    }
+
+    const caret = this.ensureSelection(selection).anchor;
     const next = movePointRight(doc, caret);
     if (pointsEqual(next, caret)) {
       return selection;
@@ -463,7 +481,8 @@ export class YDocBinding {
   deleteSelection(selection: SelectionRange): SelectionRange {
     let result = selection;
     this.ydoc.transact(() => {
-      result = this.deleteSelectionInternal(selection);
+      this.ensureReadyForEditing();
+      result = this.deleteSelectionInternal(this.ensureSelection(selection));
     }, this.localOrigin);
     return result;
   }
@@ -545,6 +564,22 @@ export class YDocBinding {
       kind: 'paragraph',
       offset: prefix.length,
     });
+  }
+
+  private ensureReadyForEditing(): void {
+    if (this.blocks.length === 0) {
+      this.blocks.insert(0, [createYParagraph('')]);
+    }
+  }
+
+  private ensureSelection(selection: SelectionRange): SelectionRange {
+    const doc = this.getDocument();
+    if (doc.blocks.length === 0) {
+      const point = { blockIndex: 0, kind: 'paragraph' as const, offset: 0 };
+      return { anchor: point, focus: point };
+    }
+
+    return normalizeSelection(selection);
   }
 
   private collapseAt(point: CaretPoint): SelectionRange {
